@@ -170,7 +170,7 @@ def _worker_loop(
                 ask_connectors = get_connectors_for_subject_token(subject_token)
             else:
                 ask_connectors = connectors
-
+            ## 调用vllm入口
             is_follow_up, processing_question = resolve_follow_up(
                 question=question,
                 history=conversation_history,
