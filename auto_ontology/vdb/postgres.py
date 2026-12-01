@@ -5,9 +5,9 @@
 """Postgres + pgvector vector store for the data and semantic layers.
 
 Backed by :class:`langchain_postgres.PGVectorStore` (the v2 vector store API).
-Records are carried as :class:`langchain_core.documents.Document` objects
-throughout. Per-database identification is stored in a real ``database_name``
-column so it can be used as a delete/search filter.
+Writes are converted to COPY rows; reads still go through
+:class:`PGVectorStore`. Per-database identification is stored in a real
+``database_name`` column so it can be used as a delete/search filter.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ from typing import Any, Iterable, Optional
 
 import psycopg
 from psycopg import sql
-from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_postgres import Column, PGEngine, PGVectorStore
 
@@ -31,14 +30,34 @@ logger = logging.getLogger(__name__)
 
 _DATABASE_METADATA_COLUMN = "database_name"
 _LABEL_METADATA_COLUMN = "label"
+#: ``PGVectorStore``'s default, which ``_get_store`` does not override.
+_CONTENT_COLUMN = "content"
+
+#: Namespace for row ids derived from a record's own ``id``. Fixed, so the same
+#: record maps to the same row on every run.
+_ROW_ID_NAMESPACE = uuid.UUID("6f1d3c52-8e0a-4b7e-9a51-2c4f0d7b9e13")
+
+
+def _row_id(metadata: dict[str, Any]) -> str | None:
+    """The row id for a record, or ``None`` to let the store pick one.
+
+    Hashed exactly as given. ``'turn-1'`` and ``' turn-1'`` are two ids as far
+    as every other reader of this metadata is concerned, and folding them
+    together here would have the second write replace the first row outright.
+    An id that is only whitespace is no id, and the store picks instead.
+    """
+    record_id = str(metadata.get("id") or "")
+    if not record_id.strip():
+        return None
+    return str(uuid.uuid5(_ROW_ID_NAMESPACE, record_id))
 
 
 class _UnusableEmbeddings(Embeddings):
     """Placeholder used when no query-side embedder is supplied.
 
-    Ingestion via :meth:`PGVectorStore.add_embeddings` does not call this — it
-    only fires if someone tries to run :meth:`PostgresVDB.retrieval` without
-    passing an ``embeddings`` instance to the constructor.
+    The write path uses COPY and does not call this — it only fires if someone
+    tries to run :meth:`PostgresVDB.retrieval` without passing an
+    ``embeddings`` instance to the constructor.
     """
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
@@ -58,6 +77,99 @@ def _flatten(records: Iterable) -> Iterable[dict]:
             yield item
         elif isinstance(item, list):
             yield from _flatten(item)
+
+
+_COPY_COLUMNS = sql.SQL(
+    "(langchain_id, content, embedding, database_name, label, langchain_metadata)"
+)
+_COPY_SELECT_COLUMNS = sql.SQL(
+    "langchain_id, content, embedding, database_name, label, langchain_metadata"
+)
+_CREATE_STAGE_SQL = sql.SQL(
+    "CREATE TEMP TABLE {} (LIKE {} INCLUDING DEFAULTS) ON COMMIT DROP"
+)
+_COPY_SQL = sql.SQL("COPY {} {} FROM STDIN")
+_UPSERT_SQL = sql.SQL(
+    "INSERT INTO {} {} SELECT {} FROM {} "
+    "ON CONFLICT (langchain_id) DO UPDATE SET "
+    "content = EXCLUDED.content, "
+    "embedding = EXCLUDED.embedding, "
+    "database_name = EXCLUDED.database_name, "
+    "label = EXCLUDED.label, "
+    "langchain_metadata = EXCLUDED.langchain_metadata"
+)
+
+_CopyRow = tuple[str, str, str, Any, Any, str]
+
+
+def _build_copy_rows(
+    records: Iterable, *, upsert: bool
+) -> tuple[list[_CopyRow], int, int]:
+    """Convert records to COPY rows; returns (rows, skipped, missing_ids)."""
+    rows: list[_CopyRow] = []
+    skipped = 0
+    missing_ids = 0
+
+    for record in _flatten(records):
+        metadata = record.get("metadata") or {}
+        embedding = metadata.get("embedding")
+        text = (
+            record.get("text") or record.get("content") or metadata.get("content")
+        )
+        if not embedding:
+            skipped += 1
+            continue
+
+        doc_metadata = {
+            "document_type": record.get("document_type"),
+            **{k: v for k, v in metadata.items() if k != "embedding"},
+        }
+        database_name = doc_metadata.pop(_DATABASE_METADATA_COLUMN, None)
+        label = doc_metadata.pop(_LABEL_METADATA_COLUMN, None)
+
+        row_id = _row_id(doc_metadata) if upsert else None
+        if upsert and row_id is None:
+            missing_ids += 1
+        row_id = row_id or str(uuid.uuid4())
+
+        # pgvector's text input format is ``[v1,v2,...]``.
+        embedding_text = "[" + ",".join(
+            repr(float(value)) for value in embedding
+        ) + "]"
+        rows.append(
+            (
+                row_id,
+                str(text or ""),
+                embedding_text,
+                database_name,
+                label,
+                json.dumps(doc_metadata, default=str),
+            )
+        )
+
+    return rows, skipped, missing_ids
+
+
+def _dedupe_copy_rows(rows: list[_CopyRow]) -> tuple[list[_CopyRow], int]:
+    """Keep the last row per stable id; returns (rows, duplicate_count)."""
+    deduped: dict[str, _CopyRow] = {}
+    for row in rows:
+        deduped[row[0]] = row
+    return list(deduped.values()), len(rows) - len(deduped)
+
+
+def _copy_rows(
+    cur: Any,
+    table: Any,
+    rows: list[_CopyRow],
+    batch_size: int,
+) -> None:
+    """COPY *rows* into *table* in chunks."""
+    for start in range(0, len(rows), batch_size):
+        chunk = rows[start : start + batch_size]
+        with cur.copy(_COPY_SQL.format(table, _COPY_COLUMNS)) as copy:
+            for row in chunk:
+                copy.write_row(row)
 
 
 def _to_async_url(url: str) -> str:
@@ -139,11 +251,12 @@ def _pool_status(engine: PGEngine) -> str:
 class PostgresVDB:
     """Vector store backed by Postgres + pgvector via LangChain v2.
 
-    Each record becomes a :class:`Document` whose ``page_content`` is
-    the searchable text and whose ``metadata`` carries the original record
-    metadata plus ``document_type``. Embeddings produced upstream by the NIM
-    pipeline are bulk-loaded into PGVectorStore via ``add_embeddings`` so we
-    don't re-run the embedder on the write path.
+    Each record becomes a row whose ``content`` is the searchable text and
+    whose ``langchain_metadata`` carries the original record metadata plus
+    ``document_type``. Embeddings produced upstream by the NIM pipeline are
+    bulk-loaded via COPY; upserts stage those rows in a temporary table and
+    apply ``INSERT ... ON CONFLICT`` so we don't re-run the embedder on the
+    write path.
 
     The metadata field ``database_name`` is promoted to a real column on the
     underlying table so it can be used as a filter for bulk deletes and
@@ -348,43 +461,23 @@ class PostgresVDB:
     def write_to_index(
         self,
         records: list,
-        batch_size: int = 5000,
+        batch_size: int = 500,
+        *,
+        upsert: bool = False,
         **kwargs: Any,
     ) -> int:
-        """Bulk-insert records via COPY, returning the number of rows written.
+        """Bulk-write records via COPY, returning the number of rows written.
 
-        Uses psycopg's text COPY instead of ``store.add_embeddings`` (which
-        does one INSERT + COMMIT per row, ~3 rows/s). COPY streams all rows in
-        a single transaction, achieving thousands of rows per second.
+        ``upsert=False`` copies directly into the collection. ``upsert=True``
+        copies into a temporary staging table and then applies
+        ``INSERT ... ON CONFLICT``, so COPY's throughput and stable-id upsert
+        semantics stay together.
+
+        With *upsert*, each row's id is derived from its metadata ``id``, so
+        writing a record again replaces its vector rather than adding a copy
+        beside it. Off by default: it relies on that ``id`` naming one row.
         """
-        rows: list[tuple] = []
-        skipped = 0
-
-        for record in _flatten(records):
-            metadata = record.get("metadata") or {}
-            embedding = metadata.get("embedding")
-            text = (
-                record.get("text") or record.get("content") or metadata.get("content")
-            )
-            if not embedding:
-                skipped += 1
-                continue
-
-            doc_metadata = {
-                "document_type": record.get("document_type"),
-                **{k: v for k, v in metadata.items() if k != "embedding"},
-            }
-
-            # Extract typed metadata columns (matching init_vectorstore_table)
-            database_name = doc_metadata.pop("database_name", None)
-            label = doc_metadata.pop("label", None)
-
-            row_id = str(uuid.uuid4())
-            # pgvector text format: [v1,v2,...]
-            emb_str = "[" + ",".join(repr(float(v)) for v in embedding) + "]"
-            metadata_json = json.dumps(doc_metadata, default=str)
-
-            rows.append((row_id, text, emb_str, database_name, label, metadata_json))
+        rows, skipped, missing_ids = _build_copy_rows(records, upsert=upsert)
 
         if not rows:
             logger.info(
@@ -392,41 +485,71 @@ class PostgresVDB:
             )
             return 0
 
-        # Ensure the table exists (and the HNSW index is built) before COPY.
-        self._get_store()
+        if upsert:
+            rows, duplicate_count = _dedupe_copy_rows(rows)
+            if missing_ids:
+                logger.warning(
+                    "PostgresVDB.write_to_index: %d row(s) have no metadata id; "
+                    "using a random id, so they cannot be upserted",
+                    missing_ids,
+                )
+            if duplicate_count:
+                logger.warning(
+                    "PostgresVDB.write_to_index: %d duplicate row id(s) in one "
+                    "upsert batch; keeping the last row for each id",
+                    duplicate_count,
+                )
 
-        qualified = sql.Identifier(self.schema_name, self.collection_name)
-        copy_sql = sql.SQL(
-            "COPY {} "
-            "(langchain_id, content, embedding, database_name, label, langchain_metadata) "
-            "FROM STDIN"
-        ).format(qualified)
+        # Ensure the collection exists (and its index is attempted) first.
+        if self._get_store() is None:
+            raise RuntimeError(
+                "PostgresVDB.write_to_index requires vector_size to create "
+                "the collection"
+            )
 
-        inserted = 0
-        _started = time.perf_counter()
+        started = time.perf_counter()
+        if upsert:
+            self._upsert_copy(rows, batch_size)
+        else:
+            self._direct_copy(rows, batch_size)
 
-        with psycopg.connect(self.connection_string) as conn:
-            with conn.cursor() as cur:
-                for start in range(0, len(rows), batch_size):
-                    chunk = rows[start : start + batch_size]
-                    with cur.copy(copy_sql) as copy:
-                        for row in chunk:
-                            copy.write_row(row)
-                    inserted += len(chunk)
-            conn.commit()
+        elapsed = time.perf_counter() - started
+        rate = len(rows) / elapsed if elapsed > 0 else float("inf")
 
-        elapsed = time.perf_counter() - _started
-        rate = inserted / elapsed if elapsed > 0 else float("inf")
         logger.info(
-            "PostgresVDB.write_to_index: copied %d rows into %s "
+            "PostgresVDB.write_to_index: %s %d rows into %s "
             "(skipped %d, %.0f rows/s, %.2fs)",
-            inserted,
+            "upserted" if upsert else "copied",
+            len(rows),
             self.collection_name,
             skipped,
             rate,
             elapsed,
         )
-        return inserted
+        return len(rows)
+
+    def _direct_copy(self, rows: list[_CopyRow], batch_size: int) -> None:
+        """COPY rows straight into the target table."""
+        target = sql.Identifier(self.schema_name, self.collection_name)
+        with psycopg.connect(self.connection_string) as conn:
+            with conn.cursor() as cur:
+                _copy_rows(cur, target, rows, batch_size)
+            conn.commit()
+
+    def _upsert_copy(self, rows: list[_CopyRow], batch_size: int) -> None:
+        """COPY rows to a temporary table, then upsert them into the target."""
+        target = sql.Identifier(self.schema_name, self.collection_name)
+        stage = sql.Identifier(f"_vdb_stage_{uuid.uuid4().hex}")
+        with psycopg.connect(self.connection_string) as conn:
+            with conn.cursor() as cur:
+                cur.execute(_CREATE_STAGE_SQL.format(stage, target))
+                _copy_rows(cur, stage, rows, batch_size)
+                cur.execute(
+                    _UPSERT_SQL.format(
+                        target, _COPY_COLUMNS, _COPY_SELECT_COLUMNS, stage
+                    )
+                )
+            conn.commit()
 
     def delete_by_database(self, database_name: str) -> list[str]:
         """Delete all rows whose ``database_name`` column matches ``database_name``.
@@ -537,6 +660,71 @@ class PostgresVDB:
         )
         return deleted
 
+    def delete_by_conversation(self, database_name: str, conversation_id: str) -> int:
+        """Delete one transcript's rows in *database_name*; returns how many.
+
+        Narrower than :meth:`delete_by_database`, which would take every other
+        transcript sharing the database with it.
+        """
+        if not self._table_exists():
+            return 0
+        with psycopg.connect(self.connection_string) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL(
+                        """
+                        DELETE FROM {table}
+                        WHERE {database} = %s
+                          AND langchain_metadata ->> 'conversation_id' = %s
+                        """
+                    ).format(
+                        table=sql.Identifier(self.schema_name, self.collection_name),
+                        database=sql.Identifier(_DATABASE_METADATA_COLUMN),
+                    ),
+                    (database_name, conversation_id),
+                )
+                deleted = cur.rowcount
+        logger.info(
+            "PostgresVDB.delete_by_conversation: deleted %d rows from %s for %s/%s",
+            deleted,
+            self.collection_name,
+            database_name,
+            conversation_id,
+        )
+        return deleted
+
+    def ids_with_content_containing(
+        self, node_ids: list[str], fragment: str
+    ) -> list[str]:
+        """The metadata ``id`` of each row among *node_ids* whose text holds *fragment*.
+
+        Matched through ``langchain_metadata ->> 'id'`` for the reason
+        :meth:`delete_by_id` is, and with ``strpos`` rather than ``LIKE`` so a
+        ``%`` or ``_`` in *fragment* is literal. Empty when the collection
+        table does not exist yet.
+        """
+        if not node_ids or not self._table_exists():
+            return []
+
+        with psycopg.connect(self.connection_string) as conn:
+            with conn.cursor() as cur:
+                # Identifiers are internal config, composed as in delete_by_id.
+                cur.execute(
+                    sql.SQL(
+                        """
+                        SELECT DISTINCT langchain_metadata ->> 'id'
+                        FROM {table}
+                        WHERE langchain_metadata ->> 'id' = ANY(%s)
+                          AND strpos({content}, %s) > 0
+                        """
+                    ).format(
+                        table=sql.Identifier(self.schema_name, self.collection_name),
+                        content=sql.Identifier(_CONTENT_COLUMN),
+                    ),
+                    (list(node_ids), fragment),
+                )
+                return [row[0] for row in cur.fetchall()]
+
     def retrieval(
         self,
         queries: list,
@@ -593,10 +781,10 @@ class PostgresVDB:
         )
         return results
 
-    def run(self, records: list) -> int:
+    def run(self, records: list, *, upsert: bool = False) -> int:
         """Create the collection if needed, then write records to it."""
         self.create_index()
-        return self.write_to_index(records)
+        return self.write_to_index(records, upsert=upsert)
 
     #: Seconds to wait for the pool to dispose before giving up on it.
     #:

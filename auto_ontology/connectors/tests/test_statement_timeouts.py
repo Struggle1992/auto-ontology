@@ -229,8 +229,8 @@ class _PgCursor:
     def execute(self, sql: str, params: Any = None) -> None:
         self._conn.log.append(("query", sql))
 
-    def fetchall(self) -> list[dict[str, int]]:
-        return [{"v": 1}]
+    def fetchall(self) -> list[tuple[int, ...]]:
+        return [(1,)]
 
 
 class _PgPool:
@@ -268,6 +268,36 @@ def test_postgres_without_timeout_sends_no_setting() -> None:
     database.execute("SELECT 1")
 
     assert conn.log == [("query", "SELECT 1")]
+
+
+def test_postgres_read_only_is_set_with_the_timeout_before_the_query() -> None:
+    database, conn = _fake_postgres()
+
+    database.execute("SELECT 1", timeout_s=1.5, read_only=True)
+
+    assert conn.log == [
+        "BEGIN",
+        (
+            "SELECT set_config('transaction_read_only', %s, true), "
+            "set_config('statement_timeout', %s, true)",
+            ("on", "1500ms"),
+        ),
+        ("query", "SELECT 1"),
+        "COMMIT",
+    ]
+
+
+def test_postgres_read_only_without_timeout_still_opens_a_transaction() -> None:
+    database, conn = _fake_postgres()
+
+    database.execute("SELECT 1", read_only=True)
+
+    assert conn.log == [
+        "BEGIN",
+        ("SELECT set_config('transaction_read_only', %s, true)", ("on",)),
+        ("query", "SELECT 1"),
+        "COMMIT",
+    ]
 
 
 def test_live_postgres_cancels_and_does_not_leak_the_cap() -> None:
@@ -317,8 +347,8 @@ class _MySQLCursor:
                 )
         self.executed.append((sql, params))
 
-    def fetchall(self) -> list[dict[str, int]]:
-        return [{"v": 1}]
+    def fetchall(self) -> list[tuple[int, ...]]:
+        return [(1,)]
 
     def close(self) -> None:
         return None
