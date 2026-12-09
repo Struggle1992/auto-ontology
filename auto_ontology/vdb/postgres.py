@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -79,11 +80,19 @@ def _flatten(records: Iterable) -> Iterable[dict]:
             yield from _flatten(item)
 
 
-_COPY_COLUMNS = sql.SQL(
-    "(langchain_id, content, embedding, database_name, label, langchain_metadata)"
+_COPY_COLUMN_NAMES = (
+    "langchain_id",
+    "content",
+    "embedding",
+    "database_name",
+    "label",
+    "langchain_metadata",
 )
-_COPY_SELECT_COLUMNS = sql.SQL(
-    "langchain_id, content, embedding, database_name, label, langchain_metadata"
+_COPY_COLUMNS = sql.SQL("({})").format(
+    sql.SQL(", ").join(sql.Identifier(name) for name in _COPY_COLUMN_NAMES)
+)
+_COPY_SELECT_COLUMNS = sql.SQL(", ").join(
+    sql.Identifier(name) for name in _COPY_COLUMN_NAMES
 )
 _CREATE_STAGE_SQL = sql.SQL(
     "CREATE TEMP TABLE {} (LIKE {} INCLUDING DEFAULTS) ON COMMIT DROP"
@@ -91,6 +100,7 @@ _CREATE_STAGE_SQL = sql.SQL(
 _COPY_SQL = sql.SQL("COPY {} {} FROM STDIN")
 _UPSERT_SQL = sql.SQL(
     "INSERT INTO {} {} SELECT {} FROM {} "
+    "ORDER BY langchain_id "
     "ON CONFLICT (langchain_id) DO UPDATE SET "
     "content = EXCLUDED.content, "
     "embedding = EXCLUDED.embedding, "
@@ -114,7 +124,7 @@ def _build_copy_rows(
         metadata = record.get("metadata") or {}
         embedding = metadata.get("embedding")
         text = record.get("text") or record.get("content") or metadata.get("content")
-        if not embedding:
+        if embedding is None or len(embedding) == 0:
             skipped += 1
             continue
 
@@ -124,6 +134,29 @@ def _build_copy_rows(
         }
         database_name = doc_metadata.pop(_DATABASE_METADATA_COLUMN, None)
         label = doc_metadata.pop(_LABEL_METADATA_COLUMN, None)
+        record_id_label = doc_metadata.get("id")
+        for position, value in enumerate(embedding):
+            try:
+                number = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"record id {record_id_label!r} has a non-numeric embedding "
+                    f"value at position {position}: {value!r}"
+                ) from exc
+            if not math.isfinite(number):
+                raise ValueError(
+                    f"record id {record_id_label!r} has a non-finite embedding "
+                    f"value at position {position}: {value!r}"
+                )
+        for field_name, field_value in (
+            (_DATABASE_METADATA_COLUMN, database_name),
+            (_LABEL_METADATA_COLUMN, label),
+        ):
+            if field_value is not None and len(str(field_value)) > 100:
+                raise ValueError(
+                    f"record id {record_id_label!r} has {field_name} longer than "
+                    "100 characters"
+                )
 
         row_id = _row_id(doc_metadata) if upsert else None
         if upsert and row_id is None:
@@ -269,7 +302,7 @@ class PostgresVDB:
     # straight into ``PGVectorStore.similarity_search_with_score_by_vector``.
     metadata_filter_format = "dict"
 
-    def __init__(self, *, reset: bool = False, **kwargs: Any) -> None:
+    def __init__(self, **kwargs: Any) -> None:
         connection_string = kwargs.get("connection_string")
         if not connection_string:
             raise ValueError(
@@ -287,18 +320,6 @@ class PostgresVDB:
         self._engine: Optional[PGEngine] = None
         self._store: Optional[PGVectorStore] = None
         self.vector_size: Optional[int] = kwargs.get("vector_size", 2048)
-        # Resetting the database embeddings prior to ingestion
-        # In order to support without recreate:
-        # 1. The ingestion should return which tables/columns were added/updated/deleted
-        # 2. The implemtation should support be fault tolerant and support incremental ingestion, which is challenging.
-        self.database_name = kwargs.get("database_name")
-        if self.database_name and reset:
-            ids = self.delete_by_database(self.database_name)
-            logger.info(
-                "PostgresVDB.delete_by_database: deleted %d rows for database %s",
-                len(ids),
-                self.database_name,
-            )
 
     # ------------------------------------------------------------------
     # Engine / store lifecycle
@@ -476,6 +497,10 @@ class PostgresVDB:
         With *upsert*, each row's id is derived from its metadata ``id``, so
         writing a record again replaces its vector rather than adding a copy
         beside it. Off by default: it relies on that ``id`` naming one row.
+
+        All COPY chunks in one call share one transaction and commit together.
+        A failure rolls back every row written by this call. Callers that need
+        partial progress must split their input into separate calls.
         """
         if batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
@@ -660,6 +685,131 @@ class PostgresVDB:
             deleted,
             self.collection_name,
             node_id,
+        )
+        return deleted
+
+    def fetch_rows_for_diff(
+        self, database_name: str, labels: list[str]
+    ) -> dict[str, list[tuple[str, str | None, str]]]:
+        """``{metadata id: [(content, embed_model, row id), ...]}`` for a database.
+
+        One entry per stored row, so an id with more than one row -- left by an
+        interrupted run -- shows as a list longer than one and can be told apart
+        from a clean row. ``embed_model`` is ``None`` for rows written before the
+        marker existed. The row id names exactly the version that was read, which
+        is what :meth:`delete_superseded` removes. Empty when the collection table
+        does not exist yet.
+        """
+        if not self._table_exists():
+            return {}
+
+        with psycopg.connect(self.connection_string) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL(
+                        """
+                        SELECT langchain_metadata ->> 'id',
+                               {content},
+                               langchain_metadata ->> 'embed_model',
+                               langchain_id::text
+                        FROM {table}
+                        WHERE {database} = %s AND {label} = ANY(%s)
+                        """
+                    ).format(
+                        table=sql.Identifier(self.schema_name, self.collection_name),
+                        content=sql.Identifier(_CONTENT_COLUMN),
+                        database=sql.Identifier(_DATABASE_METADATA_COLUMN),
+                        label=sql.Identifier(_LABEL_METADATA_COLUMN),
+                    ),
+                    (database_name, list(labels)),
+                )
+                rows: dict[str, list[tuple[str, str | None, str]]] = {}
+                for node_id, content, embed_model, row_id in cur.fetchall():
+                    if node_id is not None:
+                        rows.setdefault(node_id, []).append(
+                            (content, embed_model, row_id)
+                        )
+                return rows
+
+    def delete_by_ids(self, node_ids: list[str], batch_size: int = 1000) -> int:
+        """Delete every row whose metadata ``id`` is among *node_ids*.
+
+        The bulk form of :meth:`delete_by_id`, for the same reason it goes
+        through ``langchain_metadata ->> 'id'``. Returns the rows deleted.
+        """
+        if not node_ids or not self._table_exists():
+            return 0
+
+        deleted = 0
+        with psycopg.connect(self.connection_string) as conn:
+            with conn.cursor() as cur:
+                for start in range(0, len(node_ids), batch_size):
+                    cur.execute(
+                        sql.SQL(
+                            """
+                            DELETE FROM {table}
+                            WHERE langchain_metadata ->> 'id' = ANY(%s)
+                            """
+                        ).format(
+                            table=sql.Identifier(self.schema_name, self.collection_name)
+                        ),
+                        (list(node_ids[start : start + batch_size]),),
+                    )
+                    deleted += cur.rowcount
+        logger.info(
+            "PostgresVDB.delete_by_ids: deleted %d rows from %s for %d id(s)",
+            deleted,
+            self.collection_name,
+            len(node_ids),
+        )
+        return deleted
+
+    def delete_superseded(
+        self, old_rows: dict[str, list[str]], batch_size: int = 1000
+    ) -> int:
+        """Delete the given old rows of each node, sparing the row an upsert wrote.
+
+        *old_rows* maps a node id to the ids of the rows that were read for it
+        before the replacement was written (:meth:`fetch_rows_for_diff`). Only
+        those exact rows go, never "everything else under the node id": a writer
+        that appended its own row for the node in the meantime has made the node's
+        newer vector, and deleting it would leave the node with none.
+
+        The row an upsert writes has the id :func:`_row_id` derives from the node
+        id, and an earlier upsert's row has that same id, so it is kept even when
+        it is among the rows read.
+        """
+        pairs = [
+            (node_id, row_id) for node_id, rows in old_rows.items() for row_id in rows
+        ]
+        if not pairs or not self._table_exists():
+            return 0
+
+        deleted = 0
+        with psycopg.connect(self.connection_string) as conn:
+            with conn.cursor() as cur:
+                for start in range(0, len(pairs), batch_size):
+                    batch = pairs[start : start + batch_size]
+                    old = [row_id for _, row_id in batch]
+                    keep = [str(_row_id({"id": node_id})) for node_id, _ in batch]
+                    cur.execute(
+                        sql.SQL(
+                            """
+                            DELETE FROM {table}
+                            WHERE langchain_id::text = ANY(%s)
+                              AND langchain_id::text <> ALL(%s)
+                            """
+                        ).format(
+                            table=sql.Identifier(self.schema_name, self.collection_name)
+                        ),
+                        (old, keep),
+                    )
+                    deleted += cur.rowcount
+        logger.info(
+            "PostgresVDB.delete_superseded: deleted %d old rows from %s for %d node(s)",
+            deleted,
+            self.collection_name,
+            len(old_rows),
         )
         return deleted
 

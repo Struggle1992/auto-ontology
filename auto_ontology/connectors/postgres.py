@@ -12,7 +12,7 @@ from typing import Optional
 
 import pandas as pd
 import psycopg
-from psycopg.rows import dict_row
+from psycopg.rows import tuple_row
 from psycopg_pool import ConnectionPool
 
 from auto_ontology.catalog.constants import TableTypes
@@ -22,38 +22,13 @@ from auto_ontology.connectors.base import SQLDatabase, StatementTimeout
 def _fetch_frame(
     conn: psycopg.Connection, sql: str, parameters: Optional[list]
 ) -> pd.DataFrame:
-    with conn.cursor(row_factory=dict_row) as cur:
+    with conn.cursor(row_factory=tuple_row) as cur:
         cur.execute(sql, parameters)
         if cur.description is None:
             return pd.DataFrame()
         rows = cur.fetchall()
-    return pd.DataFrame(rows)
-
-
-def _parse_schemas_from_url(connection_string: str) -> tuple[list[str] | None, str]:
-    """Extract and strip a ``?schemas=s1,s2`` query param from a connection URL.
-
-    Returns ``(schemas, clean_url)`` where *clean_url* has the param removed so
-    psycopg/libpq does not reject it as an unknown option. ``None`` when absent.
-    """
-    from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
-
-    parsed = urlparse(connection_string)
-    schemas_raw: str | None = None
-    remaining: list[tuple[str, str]] = []
-    for key, value in parse_qsl(parsed.query):
-        if key == "schemas":
-            schemas_raw = value
-        else:
-            remaining.append((key, value))
-    if not schemas_raw:
-        return None, connection_string
-    schemas = [s.strip() for s in schemas_raw.split(",") if s.strip()]
-    if not schemas:
-        return None, connection_string
-    new_query = urlencode(remaining)
-    clean_url = urlunparse(parsed._replace(query=new_query))
-    return schemas, clean_url
+        columns = [column[0] for column in cur.description]
+    return pd.DataFrame(rows, columns=columns)
 
 
 class PostgresDatabase(SQLDatabase):
@@ -70,21 +45,17 @@ class PostgresDatabase(SQLDatabase):
     """
 
     supports_statement_timeout = True
+    supports_read_only = True
 
-    def __init__(self, connection_string: str, schemas: list[str] | None = None) -> None:
-        # Parse optional ?schemas=s1,s2 from the URL so env-var
-        # CONNECTION_STRINGS can scope a large multi-schema database without
-        # needing a catalog connection dict. Explicit *schemas* wins.
-        url_schemas, clean_url = _parse_schemas_from_url(connection_string)
-        self._schemas: list[str] | None = schemas or url_schemas
-        self._connection_string = clean_url
+    def __init__(self, connection_string: str) -> None:
+        self._connection_string = connection_string
         # Pool transparently replaces connections killed by server timeouts or
         # network middleboxes. `check_connection` runs a quick liveness probe
         # before handing a connection out; `max_idle`/`max_lifetime` cap how
         # long a connection can live, so stale ones are recycled before any
         # plausible firewall idle timeout fires.
         self._pool: ConnectionPool = ConnectionPool(
-            clean_url,
+            connection_string,
             kwargs={"autocommit": True},
             min_size=1,
             max_size=4,
@@ -114,16 +85,6 @@ class PostgresDatabase(SQLDatabase):
     def database_name(self) -> str:
         return self._database_name
 
-    def _schema_clause(self, column: str) -> tuple[str, list | None]:
-        """Return ``(SQL fragment, params)`` to filter by the schema allowlist.
-
-        Uses ``= ANY(%s)`` so psycopg binds the list as a Postgres array,
-        which is sargable against the schema-name index.
-        """
-        if not self._schemas:
-            return "", None
-        return f"AND {column} = ANY(%s)", [self._schemas]
-
     # ------------------------------------------------------------------
     # Execution
     # ------------------------------------------------------------------
@@ -134,30 +95,43 @@ class PostgresDatabase(SQLDatabase):
         parameters: Optional[list] = None,
         *,
         timeout_s: float | None = None,
+        read_only: bool = False,
     ) -> pd.DataFrame:
         """Run *sql*; with *timeout_s*, the server cancels it after that long.
 
         The cap is ``SET LOCAL statement_timeout`` inside a transaction, so it
         ends with the statement and never leaks onto the pooled connection.
+        *read_only* makes that transaction ``READ ONLY`` the same way, so the
+        server refuses writes from DML in a CTE, ``SELECT INTO``, ``FOR
+        UPDATE``, ``nextval`` or a function that writes. It is set before
+        *sql* runs, so *sql* cannot turn it back off.
 
         Raises:
             StatementTimeout: the server cancelled the statement at the cap.
         """
+        settings: list[tuple[str, str]] = []
+        if read_only:
+            settings.append(("transaction_read_only", "on"))
+        if timeout_s is not None:
+            settings.append(("statement_timeout", f"{max(1, int(timeout_s * 1000))}ms"))
         with self._pool.connection() as conn:
-            if timeout_s is None:
+            if not settings:
                 return _fetch_frame(conn, sql, parameters)
             started = time.monotonic()
             try:
                 with conn.transaction():
                     conn.execute(
-                        "SELECT set_config('statement_timeout', %s, true)",
-                        (f"{max(1, int(timeout_s * 1000))}ms",),
+                        "SELECT "
+                        + ", ".join(
+                            f"set_config('{name}', %s, true)" for name, _ in settings
+                        ),
+                        tuple(value for _, value in settings),
                     )
                     return _fetch_frame(conn, sql, parameters)
             except psycopg.errors.QueryCanceled as exc:
                 # QueryCanceled also covers pg_cancel_backend(); only the
                 # timeout we set is ours to relabel.
-                if "statement timeout" not in str(exc):
+                if timeout_s is None or "statement timeout" not in str(exc):
                     raise
                 raise StatementTimeout.since(timeout_s, started) from exc
 
@@ -187,7 +161,6 @@ class PostgresDatabase(SQLDatabase):
         view_type = TableTypes.VIEW
         materialized_view_type = TableTypes.MATERIALIZED_VIEW
         base_table_type = TableTypes.BASE_TABLE
-        _schema_cond, _schema_params = self._schema_clause("n.nspname")
         return self.execute(f"""
             SELECT
                 n.nspname   AS table_schema,
@@ -200,7 +173,7 @@ class PostgresDatabase(SQLDatabase):
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-              AND n.nspname !~ '^pg_'
+              AND n.nspname NOT LIKE 'pg\\_%'
               AND c.relispartition = false
               AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
               -- Restores what information_schema filtered for free: a relation
@@ -208,9 +181,8 @@ class PostgresDatabase(SQLDatabase):
               -- text-to-SQL will offer it and every query dies with
               -- "permission denied".
               AND has_table_privilege(c.oid, 'SELECT')
-            {_schema_cond}
             ORDER BY n.nspname, c.relname
-        """, _schema_params)
+        """)
 
     def get_columns(self) -> pd.DataFrame:
         """Columns for every relation :meth:`get_tables` returns.
@@ -237,8 +209,7 @@ class PostgresDatabase(SQLDatabase):
         catalogues, embeds and offers every table it cannot read, and every
         generated query against them dies with ``permission denied``.
         """
-        _schema_cond, _schema_params = self._schema_clause("n.nspname")
-        return self.execute(f"""
+        return self.execute("""
             SELECT
                 n.nspname                        AS table_schema,
                 c.relname                        AS table_name,
@@ -252,15 +223,14 @@ class PostgresDatabase(SQLDatabase):
             JOIN pg_class c ON c.oid = a.attrelid
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-              AND n.nspname !~ '^pg_'
+              AND n.nspname NOT LIKE 'pg\\_%'
               AND c.relispartition = false
               AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
               AND has_table_privilege(c.oid, 'SELECT')
               AND a.attnum > 0
               AND NOT a.attisdropped
-            {_schema_cond}
             ORDER BY n.nspname, c.relname, a.attnum
-        """, _schema_params)
+        """)
 
     def get_queries(self, hours: int = 24) -> pd.DataFrame:
         """Return recent queries from ``pg_stat_activity``.
@@ -288,58 +258,90 @@ class PostgresDatabase(SQLDatabase):
             return pd.DataFrame(columns=["end_time", "query_text"])
 
     def get_views(self) -> pd.DataFrame:
-        _schema_cond, _schema_params = self._schema_clause("v.table_schema")
-        return self.execute(f"""
+        return self.execute("""
             SELECT
                 v.table_schema     AS table_schema,
                 v.table_name       AS table_name,
                 v.view_definition  AS view_definition
             FROM information_schema.views v
             WHERE v.table_schema NOT IN ('pg_catalog', 'information_schema')
-            {_schema_cond}
             ORDER BY v.table_schema, v.table_name
-        """, _schema_params)
+        """)
 
     def get_pks(self) -> pd.DataFrame:
-        _schema_cond, _schema_params = self._schema_clause("tc.table_schema")
-        return self.execute(f"""
+        """One row per column of every primary key, in key order.
+
+        Read from ``pg_constraint`` for the reason :meth:`get_fks` is:
+        ``information_schema.table_constraints`` hides constraints from a role
+        that only holds ``SELECT``. A read-only catalog user saw no primary keys
+        at all, and since a refresh resets every table's key before writing the
+        ones it read, each refresh cleared them without an error.
+
+        ``conkey`` lists the key's columns in declared order, so its ordinality
+        is the column's position within the key.
+        """
+        return self.execute("""
             SELECT
-                kcu.table_schema         AS table_schema,
-                kcu.table_name           AS table_name,
-                kcu.column_name          AS column_name,
-                kcu.ordinal_position     AS ordinal_position
-            FROM information_schema.table_constraints tc
-            JOIN information_schema.key_column_usage kcu
-              ON tc.constraint_name = kcu.constraint_name
-             AND tc.table_schema    = kcu.table_schema
-            WHERE tc.constraint_type = 'PRIMARY KEY'
-              AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')
-            {_schema_cond}
-            ORDER BY kcu.table_schema, kcu.table_name, kcu.ordinal_position
-        """, _schema_params)
+                ns.nspname          AS table_schema,
+                rel.relname         AS table_name,
+                col.attname         AS column_name,
+                key.ordinal_position AS ordinal_position
+            FROM pg_constraint con
+            CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY
+                AS key(attnum, ordinal_position)
+            JOIN pg_class rel     ON rel.oid = con.conrelid
+            JOIN pg_namespace ns  ON ns.oid = rel.relnamespace
+            JOIN pg_attribute col ON col.attrelid = con.conrelid
+                                 AND col.attnum = key.attnum
+            WHERE con.contype = 'p'
+              AND ns.nspname NOT IN ('pg_catalog', 'information_schema')
+            ORDER BY table_schema, table_name, ordinal_position
+        """)
 
     def get_fks(self) -> pd.DataFrame:
-        _schema_cond, _schema_params = self._schema_clause("tc.table_schema")
-        return self.execute(f"""
+        """One row per (column, referenced column) pair of every declared foreign key.
+
+        Read from ``pg_constraint`` rather than ``information_schema``, which got
+        three things wrong:
+
+        * ``constraint_column_usage`` has no owning table, so matching it by
+          constraint *name* paired columns across constraints that share a name
+          on different tables (names are only unique per table), and attached
+          a cross-schema reference to the wrong table.
+        * It has no column position either, so a composite key came back as
+          the cross product of its columns instead of position-matched pairs.
+        * ``information_schema.table_constraints`` hides constraints from a
+          role that only holds ``SELECT``, so a read-only user saw no foreign
+          keys at all.
+
+        ``conkey`` and ``confkey`` list the referencing and referenced columns
+        in declared order; ``unnest`` over both zips them by position. Foreign
+        keys whose tables are not catalogued are dropped later, in ``add_fks``.
+        """
+        return self.execute("""
             SELECT
-                kcu.table_schema         AS table_schema,
-                kcu.table_name           AS table_name,
-                kcu.column_name          AS column_name,
-                ccu.table_schema         AS referenced_schema,
-                ccu.table_name           AS referenced_table,
-                ccu.column_name          AS referenced_column
-            FROM information_schema.table_constraints tc
-            JOIN information_schema.key_column_usage kcu
-              ON tc.constraint_name = kcu.constraint_name
-             AND tc.table_schema    = kcu.table_schema
-            JOIN information_schema.constraint_column_usage ccu
-              ON tc.constraint_name = ccu.constraint_name
-             AND tc.table_schema    = ccu.table_schema
-            WHERE tc.constraint_type = 'FOREIGN KEY'
-              AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')
-            {_schema_cond}
-            ORDER BY kcu.table_schema, kcu.table_name, kcu.column_name
-        """, _schema_params)
+                src_ns.nspname   AS table_schema,
+                src.relname      AS table_name,
+                src_col.attname  AS column_name,
+                ref_ns.nspname   AS referenced_schema,
+                ref.relname      AS referenced_table,
+                ref_col.attname  AS referenced_column
+            FROM pg_constraint con
+            CROSS JOIN LATERAL unnest(con.conkey, con.confkey)
+                AS key(src_attnum, ref_attnum)
+            JOIN pg_class src         ON src.oid = con.conrelid
+            JOIN pg_namespace src_ns  ON src_ns.oid = src.relnamespace
+            JOIN pg_attribute src_col ON src_col.attrelid = con.conrelid
+                                     AND src_col.attnum = key.src_attnum
+            JOIN pg_class ref         ON ref.oid = con.confrelid
+            JOIN pg_namespace ref_ns  ON ref_ns.oid = ref.relnamespace
+            JOIN pg_attribute ref_col ON ref_col.attrelid = con.confrelid
+                                     AND ref_col.attnum = key.ref_attnum
+            WHERE con.contype = 'f'
+              AND src_ns.nspname NOT IN ('pg_catalog', 'information_schema')
+            ORDER BY table_schema, table_name, column_name,
+                     referenced_schema, referenced_table, referenced_column
+        """)
 
     # ------------------------------------------------------------------
     # Lifecycle

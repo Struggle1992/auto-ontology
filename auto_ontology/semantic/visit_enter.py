@@ -25,6 +25,7 @@ from auto_ontology.dal.attributes import merge_column_attribute
 from auto_ontology.dal.datasources import (
     clear_column_values,
     mark_table_as_junction,
+    set_not_useful_columns,
     store_column_date_formats,
     store_column_distinct_ratios,
     store_column_distinct_values,
@@ -61,6 +62,7 @@ from auto_ontology.server.sql_attributes.service import (
     create_sql_attribute,
 )
 from auto_ontology.utils.sql_identifiers import quoted_identifier
+from auto_ontology.utils.sql_limits import with_row_limit
 
 if TYPE_CHECKING:
     from auto_ontology.connectors.base import SQLDatabase
@@ -398,13 +400,23 @@ def _distinct_values_if_low_cardinality(
     most-common-values behaviour. The ``LIMIT`` keeps the probe cheap even on
     huge, high-cardinality columns (the scan stops after cap + 1 distinct rows).
     """
-    quoted = quoted_identifier(col_name, getattr(connector, "dialect", None))
+    dialect = getattr(connector, "dialect", None)
+    quoted = quoted_identifier(col_name, dialect)
+    # Built outside the ``try``: a query sqlglot cannot rewrite says nothing
+    # about the warehouse, so it must not reach the sampling breaker.
     try:
-        df = execute_capped(
-            connector,
-            f"SELECT DISTINCT {quoted} FROM {qualified} "
-            f"WHERE {quoted} IS NOT NULL LIMIT {cap + 1}",
+        sql = with_row_limit(
+            f"SELECT DISTINCT {quoted} FROM {qualified} WHERE {quoted} IS NOT NULL",
+            cap + 1,
+            dialect,
         )
+    except ValueError as exc:
+        logger.warning(
+            "Distinct-value probe on %s.%s skipped: %s", qualified, col_name, exc
+        )
+        return None
+    try:
+        df = execute_capped(connector, sql)
     except Exception as exc:
         # Falling back to the row sample's top-N is a fine outcome, but a probe
         # that times out is not free: it is a full column scan per text column,
@@ -443,14 +455,26 @@ def probe_ascending_distinct_values(
     """
     if _sampling_breaker.is_open(connector):
         return None
-    quoted = quoted_identifier(column_name, getattr(connector, "dialect", None))
+    dialect = getattr(connector, "dialect", None)
+    quoted = quoted_identifier(column_name, dialect)
     qualified = connector.qualify(schema_name, table_name)
     try:
-        df = execute_capped(
-            connector,
-            f"SELECT DISTINCT {quoted} FROM {qualified} WHERE {quoted} IS NOT NULL "
-            f"ORDER BY {quoted} LIMIT {KEY_DISTINCT_VALUES_LIMIT}",
+        sql = with_row_limit(
+            f"SELECT DISTINCT {quoted} FROM {qualified} "
+            f"WHERE {quoted} IS NOT NULL ORDER BY {quoted}",
+            KEY_DISTINCT_VALUES_LIMIT,
+            dialect,
         )
+    except ValueError as exc:
+        logger.warning(
+            "Ascending distinct-value probe on %s.%s skipped: %s",
+            qualified,
+            column_name,
+            exc,
+        )
+        return None
+    try:
+        df = execute_capped(connector, sql)
     except Exception as exc:
         _sampling_breaker.record_failure(connector, exc)
         logger.warning(
@@ -498,6 +522,43 @@ def _store_key_distinct_values(
     store_column_distinct_values(table["id"], values)
 
 
+def _catalog_names_by_label(
+    labels: Sequence[Any], catalog_names: Sequence[str]
+) -> dict[Any, str]:
+    """Map the sample frame's column labels to the table's catalog column names.
+
+    A driver may return result labels in another case than the catalog holds,
+    while everything profiling stores or returns is matched on the catalog
+    name. In order: a label equal to a catalog name is that column; otherwise
+    a label whose case-folded form equals the case-folded name of exactly one
+    catalog column is that column. A label left without a column, or sharing
+    one with another label, is absent from the result and is not profiled.
+    """
+    names = set(catalog_names)
+    names_by_folded: dict[str, list[str]] = defaultdict(list)
+    for name in names:
+        names_by_folded[name.casefold()].append(name)
+    label_texts = {str(label) for label in labels}
+
+    targets: list[str | None] = []
+    for label in labels:
+        text = str(label)
+        if text in names:
+            targets.append(text)
+            continue
+        alike = names_by_folded.get(text.casefold(), [])
+        # A column whose exact name is among the labels belongs to that label.
+        folds_to_one = len(alike) == 1 and alike[0] not in label_texts
+        targets.append(alike[0] if folds_to_one else None)
+
+    claims = Counter(target for target in targets if target is not None)
+    return {
+        label: target
+        for label, target in zip(labels, targets)
+        if target is not None and claims[target] == 1
+    }
+
+
 def calculate_columns_profiling(
     table: dict[str, Any],
     columns: list[dict[str, Any]],
@@ -505,8 +566,26 @@ def calculate_columns_profiling(
     *,
     probe_distinct_values: bool = True,
     pii_columns: set[str] | None = None,
+    profile_uniqueness: bool = True,
+    capture_sample_values: bool = True,
+    detect_date_formats: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Profile a table's columns from a live sample of up to 1000 rows.
+
+    Three switches decide what the sample is used for, and the sample itself
+    runs only when at least one is on (otherwise nothing is queried and ``{}``
+    comes back):
+
+    - ``profile_uniqueness`` (the ``data_profiling_enabled`` flag): compute and
+      persist ``is_unique`` and ``distinct_ratio``.
+    - ``capture_sample_values`` (``columns_sample_values_enabled``): compute and
+      persist ``sample_values``. The ``probe_distinct_values`` probe refines
+      those values, so it runs only when this is on too.
+    - ``detect_date_formats`` (``date_time_format_detection_enabled``): infer and
+      persist the date ``format``.
+
+    A result entry carries only the keys whose switch is on; a consumer reads a
+    missing ``is_unique`` or ``sample_values`` as unknown.
 
     Columns tagged ``PII`` (``pii_columns``, looked up from the catalog when
     None) are left out of the ``SELECT`` itself, so their values never leave
@@ -521,10 +600,10 @@ def calculate_columns_profiling(
     values that the row prefix may have missed.
 
     ``probe_distinct_values`` gates only that second step. The bounded
-    ``SELECT * ... LIMIT 1000`` always runs; the DISTINCT probe is the
-    unbounded one (a full-column scan per column on warehouses where
+    ``SELECT * ... LIMIT 1000`` runs whenever one of the three switches above is
+    on; the DISTINCT probe is the unbounded one (a full-column scan per column on warehouses where
     ``DISTINCT`` + ``LIMIT`` does not early-stop), so it is what the
-    "Distinct Value Scanning" setting turns off. With it off, a column keeps
+    "Distinct Column Sample Values" setting turns off. With it off, a column keeps
     the top-N values from the row sample rather than gaining nothing.
 
     Sample values keep the type the warehouse returned (see
@@ -551,11 +630,18 @@ def calculate_columns_profiling(
     all.
 
     Returns ``{column_name: {"sample_values": [top-5 values], "is_unique":
-    bool, "format": str | None}}`` for *all* columns (values unfiltered —
-    includes dates, uuids and long strings).
+    bool, "format": str | None}}`` for every profiled column (values
+    unfiltered — includes dates, uuids and long strings).
+
+    Every column name above is the catalog column name, not the sample frame's
+    label: the labels are mapped once, before the per-column work (see
+    ``_catalog_names_by_label``), and a label that maps to no single catalog
+    column is not profiled.
     """
     schema_name = table.get("schema_name")
     table_name = table["name"]
+    if not (profile_uniqueness or capture_sample_values or detect_date_formats):
+        return {}
     # Qualification is the connector's rule, not ours: engines with a
     # catalog.schema.table namespace prepend their bound catalog here, and a
     # two-level name would resolve against the wrong catalog.
@@ -581,10 +667,16 @@ def calculate_columns_profiling(
         select_list = "*"
 
     try:
-        df = execute_capped(
-            connector,
-            f"SELECT {select_list} FROM {qualified} LIMIT {_PROFILING_SAMPLE_LIMIT}",
+        sql = with_row_limit(
+            f"SELECT {select_list} FROM {qualified}",
+            _PROFILING_SAMPLE_LIMIT,
+            getattr(connector, "dialect", None),
         )
+    except ValueError as exc:
+        logger.warning("[%s] column profiling skipped: %s", table_name, exc)
+        return {}
+    try:
+        df = execute_capped(connector, sql)
     except Exception as exc:
         _sampling_breaker.record_failure(connector, exc)
         logger.warning(
@@ -606,8 +698,25 @@ def calculate_columns_profiling(
     distinct_ratios: dict[str, float] = {}
     date_formats: dict[str, str] = {}
 
-    for column in df.columns:
-        col_name = str(column)
+    labels = list(df.columns)
+    # A label may map only to a column that was allowed into the sample: a
+    # driver that shortens a label must not point it at a withheld PII column.
+    mappable_names = [name for name in type_by_column if name not in pii_columns]
+    catalog_name_by_label = _catalog_names_by_label(labels, mappable_names)
+    skipped = len(labels) - len(catalog_name_by_label)
+    if skipped:
+        logger.warning(
+            "[%s] %d of %d sampled column label(s) match no single catalog "
+            "column — not profiled",
+            table_name,
+            skipped,
+            len(labels),
+        )
+
+    for column in labels:
+        col_name = catalog_name_by_label.get(column)
+        if col_name is None:
+            continue
         try:
             series = df[column].dropna()
             values = [_json_ready_sample(v) for v in series.tolist()]
@@ -646,7 +755,8 @@ def calculate_columns_profiling(
         # per column on warehouses where DISTINCT + LIMIT does not early-stop.
         col_values = top5
         if (
-            probe_distinct_values
+            capture_sample_values
+            and probe_distinct_values
             and not is_unique
             and len(top5) < _PROFILING_TOP_N
             and _is_text_sample_type(declared_type)
@@ -673,22 +783,26 @@ def calculate_columns_profiling(
         # and date values are short enough that keeping them costs little.
         date_format = (
             infer_date_format(series)
-            if is_date_type(declared_type) or _is_text_sample_type(declared_type)
+            if detect_date_formats
+            and (is_date_type(declared_type) or _is_text_sample_type(declared_type))
             else None
         )
         if date_format:
             date_formats[col_name] = date_format
 
-        uniqueness[col_name] = is_unique
-        if distinct_ratio is not None:
-            distinct_ratios[col_name] = distinct_ratio
-        profiling[col_name] = {
-            "sample_values": col_values,
-            "is_unique": is_unique,
-            "format": date_format,
-        }
+        entry: dict[str, Any] = {}
+        if capture_sample_values:
+            entry["sample_values"] = col_values
+        if profile_uniqueness:
+            uniqueness[col_name] = is_unique
+            if distinct_ratio is not None:
+                distinct_ratios[col_name] = distinct_ratio
+            entry["is_unique"] = is_unique
+        if detect_date_formats:
+            entry["format"] = date_format
+        profiling[col_name] = entry
 
-        if _is_excluded_sample_type(declared_type):
+        if not capture_sample_values or _is_excluded_sample_type(declared_type):
             continue
 
         # JSONB columns: the raw value is a Python dict and its string
@@ -870,10 +984,13 @@ def calculate_columns_profiling(
             sample_values[col_name] = filtered
 
     table_id = table["id"]
-    store_column_sample_values(table_id, sample_values)
-    store_column_uniqueness(table_id, uniqueness)
-    store_column_distinct_ratios(table_id, distinct_ratios)
-    store_column_date_formats(table_id, date_formats)
+    if capture_sample_values:
+        store_column_sample_values(table_id, sample_values)
+    if profile_uniqueness:
+        store_column_uniqueness(table_id, uniqueness)
+        store_column_distinct_ratios(table_id, distinct_ratios)
+    if detect_date_formats:
+        store_column_date_formats(table_id, date_formats)
 
     return profiling
 
@@ -888,22 +1005,42 @@ def process_table(
     probe_distinct_values: bool = True,
     probe_key_values: bool = True,
     extract_table_sql_attributes: bool = False,
+    mark_junction_tables: bool = True,
+    generate_descriptions: bool = True,
+    profile_uniqueness: bool = True,
+    capture_sample_values: bool = True,
+    detect_date_formats: bool = True,
     commit_slot: AbstractContextManager[None] | None = None,
 ) -> ProcessTableResult:
     """Build taxonomy nodes for one table: Term and ColumnAttributes.
 
-    ``probe_distinct_values`` mirrors the "Distinct Value Scanning" setting,
+    ``probe_distinct_values`` mirrors the "Distinct Column Sample Values" setting,
     read once per run by the caller. It gates only the per-column ``SELECT
-    DISTINCT`` probes; the bounded row sample always runs. Defaults to True so
-    a direct caller keeps the historical behaviour.
+    DISTINCT`` probes, not the bounded row sample.
 
-    ``probe_key_values`` is the inverse of ``PREVENT_SEMANTIC_FK_DB_QUERIES``:
+    ``probe_key_values`` mirrors the ``semantic_fk_validation_enabled`` flag:
     whether the suspected FK and PK columns get their ascending distinct values
     probed for semantic FK resolution.
 
-    ``extract_table_sql_attributes`` mirrors ``ENABLE_TABLE_SQL_ATTRIBUTES``:
+    ``extract_table_sql_attributes`` mirrors the ``table_sql_attributes_enabled`` flag:
     whether each Term with at least two mapped columns gets LLM-proposed
     derived-metric SqlAttributes (``source="table"``). Off by default.
+
+    ``mark_junction_tables`` mirrors the ``junction_tables_enabled`` flag: whether
+    a table the FK-detection call classifies as a junction is marked as one.
+
+    ``generate_descriptions`` mirrors the ``description_generation_enabled`` flag:
+    whether undocumented columns get an LLM-written description.
+
+    ``profile_uniqueness``, ``capture_sample_values`` and ``detect_date_formats``
+    mirror the ``data_profiling_enabled``, ``columns_sample_values_enabled`` and
+    ``date_time_format_detection_enabled`` flags; see
+    :func:`calculate_columns_profiling` for what each controls. The sample is
+    skipped when all three are off.
+
+    Each defaults to its flag's registry default, so a caller that passes
+    nothing does what a deployment that never touched the toggles would do.
+    ``pipeline.py`` passes the values it read for the run.
 
     ``commit_slot`` lets the parallel pipeline impose canonical table ordering
     only on persistence. Direct callers fall back to the process-local lock.
@@ -912,8 +1049,10 @@ def process_table(
     table_name = table["name"]
 
     # Columns profiling — requires a live connector; skipped only when one is
-    # unavailable. The bounded SELECT * ... LIMIT sample runs unconditionally;
-    # the setting gates the unbounded DISTINCT probes inside. It persists
+    # unavailable. The bounded SELECT * ... LIMIT sample runs unless
+    # profile_uniqueness, capture_sample_values, and detect_date_formats are
+    # all off; probe_distinct_values gates the unbounded DISTINCT probes
+    # inside. It persists
     # sample_values, is_unique, and format onto Column nodes, and maps those
     # values for FK detection below.
     connector = _resolve_connector(database_name)
@@ -942,6 +1081,12 @@ def process_table(
         logger.warning(
             "[%s] Skipping value sampling — could not read PII tags", table_name
         )
+    elif not (profile_uniqueness or capture_sample_values or detect_date_formats):
+        logger.info(
+            "[%s] Skipping value sampling — data_profiling, columns_sample_values "
+            "and date_time_format_detection are all off",
+            table_name,
+        )
     elif connector is not None and _sampling_breaker.is_open(connector):
         # Already established that this warehouse is not answering samples.
         # Re-asking costs the timeout per table and returns nothing.
@@ -959,6 +1104,9 @@ def process_table(
                     connector,
                     probe_distinct_values=probe_distinct_values,
                     pii_columns=pii_columns,
+                    profile_uniqueness=profile_uniqueness,
+                    capture_sample_values=capture_sample_values,
+                    detect_date_formats=detect_date_formats,
                 )
         except Exception:
             logger.warning(
@@ -985,6 +1133,17 @@ def process_table(
     }
     all_fk_names = declared_fk_names | suggested_fk_names
 
+    # None means the model gave no answer: keep whatever an earlier pass stored.
+    not_useful_names = set(fk_suggestions.not_useful_column_names or ())
+    if fk_suggestions.not_useful_column_names is not None:
+        set_not_useful_columns(table_id, not_useful_names)
+    if not_useful_names:
+        logger.info(
+            "[%s] not useful column(s), no attributes or semantic FKs: %s",
+            table_name,
+            sorted(not_useful_names),
+        )
+
     column_names = {col.get("name") for col in ctx.get("columns", [])}
     key_names = (
         all_fk_names
@@ -992,6 +1151,7 @@ def process_table(
         | set(fk_suggestions.pk_column_names)
     ) & column_names
     key_names -= pii_columns or set()
+    key_names -= not_useful_names
     if (
         probe_key_values
         and pii_columns is not None
@@ -1006,7 +1166,8 @@ def process_table(
     # by the later bridge pass. Require both the conservative LLM decision and
     # structural evidence for at least two FK roles before persisting it.
     if (
-        len(ctx.get("columns", [])) > 2
+        mark_junction_tables
+        and len(ctx.get("columns", [])) > 2
         and fk_suggestions.is_junction_table
         and len(all_fk_names) >= 2
     ):
@@ -1017,11 +1178,21 @@ def process_table(
             fk_suggestions.junction_table_rationale or "LLM table-grain decision",
         )
 
+    useful_columns = [
+        col for col in ctx.get("columns", []) if col.get("name") not in not_useful_names
+    ]
     non_fk_columns = [
-        col for col in ctx.get("columns", []) if col.get("name") not in all_fk_names
+        col for col in useful_columns if col.get("name") not in all_fk_names
     ]
     undocumented = sum(1 for col in non_fk_columns if lacks_description(col))
-    if undocumented:
+    if undocumented and not generate_descriptions:
+        logger.info(
+            "[%s] Skipping descriptions for %d column(s) — "
+            "description_generation_enabled is off",
+            table_name,
+            undocumented,
+        )
+    elif undocumented:
         with _step(table_name, f"Describing {undocumented} undocumented column(s)"):
             fill_missing_column_descriptions(
                 table_id, non_fk_columns, columns_profiling_samples
@@ -1029,7 +1200,7 @@ def process_table(
 
     # --- Build attribute specs for non-FK columns ---
     specs = column_attribute_specs(
-        ctx.get("columns", []),
+        useful_columns,
         declared_fks,
         suggested_fk_columns=all_fk_names,
     )
