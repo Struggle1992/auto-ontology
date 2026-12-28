@@ -8,12 +8,17 @@ import type { NextConfig } from 'next';
 
 dotenv.config({ path: path.resolve(__dirname, '..', '.env') });
 
+const appUrlHostname = process.env.APP_URL
+	? new URL(process.env.APP_URL).hostname
+	: undefined;
+
 // NOTE: there are intentionally no `rewrites()`. Every /api/* path that used to
 // be proxied to the Python backend via a rewrite is now served by a dedicated,
 // permission-gated route handler under app/api/** that forwards to the backend
 // (see auth/proxy-backend.ts + withPermission). Rewrites bypass route handlers,
 // so they can't be access-controlled — hence the move.
 const nextConfig: NextConfig = {
+	allowedDevOrigins: appUrlHostname ? [appUrlHostname] : undefined,
 	output: process.env.NEXT_OUTPUT === 'standalone' ? 'standalone' : undefined,
 	outputFileTracingRoot: path.resolve(__dirname, '..'),
 	transpilePackages: ['@nvidia/foundations-react-core'],

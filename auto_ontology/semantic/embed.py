@@ -117,6 +117,7 @@ def build_semantic_embedder(
         embed_invoke_url=resolve("EMBED", "ENDPOINT"),
         model_name=resolve("EMBED", "MODEL"),
         api_key=api_key,
+        auth_type=resolve("EMBED", "AUTH_TYPE"),
     )
     vdb = get_semantic_vdb()
     return SemanticEmbedder(

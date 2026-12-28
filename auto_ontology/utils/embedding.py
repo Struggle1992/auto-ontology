@@ -20,6 +20,9 @@ import logging
 import math
 import threading
 import time
+import base64
+
+import jwt
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal
@@ -100,6 +103,7 @@ class EmbedParams:
     embed_invoke_url: str
     api_key: str = field(default="", repr=False)
     embed_modality: str = "text"
+    auth_type: str = "bearer"
     inference_batch_size: int = 32
     nim_http_max_concurrent: int = 32
     request_timeout_s: float = 600.0
@@ -133,6 +137,7 @@ def get_embed_params() -> EmbedParams:
         embed_invoke_url=resolve("EMBED", "ENDPOINT"),
         model_name=resolve("EMBED", "MODEL"),
         api_key=resolve("EMBED", "API_KEY"),
+        auth_type=resolve("EMBED", "AUTH_TYPE"),
     )
 
 
@@ -162,7 +167,7 @@ def _http_client(params: EmbedParams) -> httpx.Client:
     with _http_clients_lock:
         client = _http_clients.get(url)
         if client is None:
-            client = _http_clients[url] = httpx.Client()
+            client = _http_clients[url] = httpx.Client(verify=False)
         return client
 
 
@@ -186,7 +191,7 @@ def _extract_vectors(payload: object, expected: int) -> list[list[float]]:
     if isinstance(payload, list):
         raw = payload
     elif isinstance(payload, dict):
-        for key in ("embeddings", "vectors", "result", "data"):
+        for key in ("embeddings", "vectors", "result", "data", "sentence_embeddings"):
             value = payload.get(key)
             if value is not None:
                 raw = value
@@ -217,6 +222,18 @@ def _extract_vectors(payload: object, expected: int) -> list[list[float]]:
         )
     return vectors
 
+JWT_ALGORITHM = 'HS256'  # 认证算法
+
+def _generated_jwt_token(jwt_key):
+    now = int(time.time())
+    payload = {
+        'iat': now - 60 * 10,  # -10分钟 避免时间差造成的token不可用
+        'exp': now + 60 * 30  # 30 分钟后过期
+    }
+    dynamic_token = jwt.encode(payload, base64.b64decode(jwt_key), algorithm=JWT_ALGORITHM)
+    if isinstance(dynamic_token, bytes):       # PyJWT 1.x 返回 bytes
+        dynamic_token = dynamic_token.decode('utf-8')
+    return dynamic_token
 
 def _post_embeddings(
     params: EmbedParams,
@@ -233,7 +250,7 @@ def _post_embeddings(
     """
     headers: dict[str, str] = {"Content-Type": "application/json"}
     if params.api_key:
-        headers[_AUTH_HEADER] = params.api_key
+        headers[_AUTH_HEADER] = _generated_jwt_token(params.api_key) if params.auth_type == "jwt" else params.api_key
     payload = {"texts": list(texts), "model_name": params.model_name}
     client = _http_client(params)
     last_exc: Exception | None = None
