@@ -26,6 +26,7 @@ from auto_ontology.vdb.postgres import (
     PostgresVDB,
     _build_copy_rows,
     _copy_rows,
+    _metadata_json,
     _UPSERT_SQL,
 )
 
@@ -207,6 +208,44 @@ def test_overlong_promoted_metadata_fails_before_copy(
 
     with pytest.raises(ValueError, match="database_name longer than 100"):
         vdb.write_to_index([record])
+
+
+def test_non_finite_metadata_fails_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vdb = PostgresVDB(connection_string="postgresql://unused")
+    monkeypatch.setattr(vdb, "_get_store", _unexpected)
+    record = _record("bad")
+    record["metadata"]["score"] = math.nan
+
+    with pytest.raises(ValueError, match="not JSON-safe"):
+        vdb.write_to_index([record])
+
+
+def test_nul_in_text_fails_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vdb = PostgresVDB(connection_string="postgresql://unused")
+    monkeypatch.setattr(vdb, "_get_store", _unexpected)
+
+    with pytest.raises(ValueError, match="NUL in text"):
+        vdb.write_to_index([_record("bad", text="bad\x00text")])
+
+
+def test_nul_in_metadata_fails_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vdb = PostgresVDB(connection_string="postgresql://unused")
+    monkeypatch.setattr(vdb, "_get_store", _unexpected)
+    record = _record("bad")
+    record["metadata"]["description"] = "bad\x00value"
+
+    with pytest.raises(ValueError, match="NUL in metadata"):
+        vdb.write_to_index([record])
+
+
+def test_literal_unicode_escape_in_metadata_is_not_a_nul() -> None:
+    assert _metadata_json({"description": r"\u0000"}, "r1")
 
 
 def test_copy_column_names_include_promoted_metadata_columns() -> None:

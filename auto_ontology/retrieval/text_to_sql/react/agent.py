@@ -60,6 +60,12 @@ def _tool_thought(call: dict[str, Any]) -> str:
         return f"Searching for: {args.get('query', '')}"
     if name == ToolName.READ_TURN:
         return f"Reading turn {args.get('turn', '')} of {args.get('conversation', '')}."
+    if name == ToolName.SUBJECTS:
+        return "Listing what the past conversations are about."
+    if name == ToolName.OUTLINE:
+        return "Outlining the past conversations in order."
+    if name == ToolName.NOTES:
+        return "Reading notes on the past conversations."
     if name == ToolName.RUN_SQL and str(args.get("final")).lower() != "true":
         return "Running a query to check the data."
     if name == ToolName.PREDICT:
@@ -163,6 +169,10 @@ class ReactSQLAgent(BaseAgent):
                 "custom_analyses_used": custom_analyses_used(ctx, None, dialect),
             }
             path_state["final_response"] = response
+            if not result.prediction.answered:
+                path_state["target_db"] = None
+            elif result.prediction.database:
+                path_state["target_db"] = result.prediction.database
             return {
                 "decision": "predicted",
                 "messages": list(state.get("messages") or [])
@@ -202,6 +212,7 @@ class ReactSQLAgent(BaseAgent):
             path_state["relevant_tables"] = tables_in_database(
                 path_state["relevant_tables"], ctx.submitted_database
             )
+            path_state["target_db"] = ctx.submitted_database
         path_state["sql_code"] = submission.sql
         analyses_used = custom_analyses_used(ctx, submission.sql, dialect)
         if answer_synthesis_enabled():

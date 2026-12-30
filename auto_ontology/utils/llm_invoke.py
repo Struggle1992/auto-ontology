@@ -144,6 +144,11 @@ _RETRYABLE_TOKENS = (
     "429",
     "Too Many Requests",
     "503",
+    # A reverse proxy in front of a self-hosted model answers 502 while the
+    # model server restarts or reloads. The SDK puts the status in brackets,
+    # so "[502]" does not match a 502 that is only part of the message text.
+    "[502]",
+    "Bad Gateway",
     "ResourceExhausted",
     "Service Unavailable",
     "timed out",
@@ -211,6 +216,60 @@ _NON_REASONING_BASE_URL = resolve("NON_REASONING", "ENDPOINT")
 _NON_REASONING_MODEL_NAME = resolve("NON_REASONING", "MODEL")
 _NON_REASONING_API_KEY = resolve("NON_REASONING", "API_KEY")
 
+_PROVIDER = os.environ.get("LLM_PROVIDER", "").strip().lower()
+
+
+def _gzip_tolerant_http_client():
+    """httpx client tolerant of gateways that mislabel ``Content-Encoding: gzip``.
+
+    Some OpenAI-compatible gateways set ``Content-Encoding: gzip`` on plain
+    JSON/SSE bodies, which breaks httpx's transparent decoding. This transport
+    removes the header and instead detects real gzip by its magic bytes,
+    decompressing only when the body actually is gzip.
+    """
+    import zlib
+
+    import httpx
+
+    class _MaybeGzipStream(httpx.SyncByteStream):
+        def __init__(self, stream):
+            self._stream = stream
+
+        def __iter__(self):
+            decoder = None
+            for chunk in self._stream:
+                if decoder is None:
+                    if not chunk:
+                        continue
+                    decoder = (
+                        zlib.decompressobj(31)
+                        if chunk.startswith(b"\x1f\x8b")
+                        else False
+                    )
+                if decoder:
+                    decoded = decoder.decompress(chunk)
+                    if decoded:
+                        yield decoded
+                else:
+                    yield chunk
+            if decoder:
+                decoded = decoder.flush()
+                if decoded:
+                    yield decoded
+
+        def close(self):
+            self._stream.close()
+
+    class _GzipFixTransport(httpx.HTTPTransport):
+        def handle_request(self, request):
+            response = super().handle_request(request)
+            if "gzip" in response.headers.get("content-encoding", "").lower():
+                del response.headers["content-encoding"]
+                response.stream = _MaybeGzipStream(response.stream)
+            return response
+
+    return httpx.Client(transport=_GzipFixTransport(), timeout=LLM_INVOKE_TIMEOUT_S, verify=False)
+
 
 def _build_client(
     *,
@@ -222,10 +281,28 @@ def _build_client(
 ) -> BaseChatModel:
     """Build a chat client for the given model/endpoint.
 
-    OpenAI-family models (``openai/``, ``azure/``, ``aws/`` prefixes) go through
-    ``ChatOpenAI``, which supports structured output. Everything else uses
-    ``ChatNVIDIA``.
+    ``LLM_PROVIDER=openai`` forces ``ChatOpenAI`` against a generic
+    OpenAI-compatible gateway, using the base URL verbatim (no ``/v1``
+    appended) and streaming responses. Otherwise OpenAI-family models
+    (``openai/``, ``azure/``, ``aws/`` prefixes) go through ``ChatOpenAI``,
+    which supports structured output, and everything else uses ``ChatNVIDIA``.
     """
+    if _PROVIDER == "openai":
+        from langchain_openai import ChatOpenAI
+
+        return ChatOpenAI(
+            model=model,
+            api_key=api_key,
+            base_url=(base_url or "").rstrip("/"),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=LLM_INVOKE_TIMEOUT_S,
+            max_retries=0,
+            streaming=True,
+            stream_usage=False,
+            http_client=_gzip_tolerant_http_client(),
+        )
+
     # DeepSeek is OpenAI-compatible for chat and JSON mode, but not for the
     # json_schema structured-output path ChatNVIDIA uses.
     if "deepseek" in model.lower() or "deepseek" in (base_url or "").lower():
@@ -503,7 +580,13 @@ def _structured_output_kwargs(llm: BaseChatModel) -> dict:
     "required", and langchain's default of naming the tool) hits that conflict, and only
     omitting it succeeds. The model still calls the tool without being forced to, and
     the caller retries if it ever answers without one.
+
+    ``LLM_PROVIDER=openai`` returns the ``prompt_json`` sentinel: the caller
+    puts the schema in a system message and parses the reply locally, needing
+    no server-side ``response_format`` or tool-calling support.
     """
+    if _PROVIDER == "openai":
+        return {"method": "prompt_json"}
     if _is_claude(llm):
         return {"method": "function_calling", "tool_choice": None}
     # DeepSeek accepts response_format={"type": "json_object"} but rejects the
@@ -548,6 +631,32 @@ def _response_text(response: object) -> str:
     return content if isinstance(content, str) else str(content)
 
 
+def _parse_json_reply(response: object, schema: Type[T]) -> T | None:
+    """Parse a raw chat reply into *schema*, stripping Markdown code fences.
+
+    Malformed JSON raises ``ValidationError`` so the caller's self-correcting
+    retry engages; empty content returns ``None``.
+    """
+    text = _response_text(response).strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+        text = text.rsplit("```", 1)[0].strip()
+    if not text:
+        return None
+    return schema.model_validate_json(text)
+
+
+def _invoke_prompt_json(
+    llm: BaseChatModel, messages: list[BaseMessage], schema: Type[T]
+) -> T | None:
+    """Structured call for gateways with no structured-output support.
+
+    The caller puts the JSON schema in a system message; the reply is parsed
+    locally. No ``response_format``, ``guided_json``, or tools are sent.
+    """
+    return _parse_json_reply(llm.invoke(messages), schema)
+
+
 def _invoke_guided_json(
     llm: BaseChatModel, messages: list[BaseMessage], schema: Type[T]
 ) -> T | None:
@@ -574,13 +683,7 @@ def _invoke_guided_json(
         guided_json=schema.model_json_schema(),
         chat_template_kwargs={"enable_thinking": False},
     ).invoke(messages)
-    text = _response_text(response).strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[1] if "\n" in text else ""
-        text = text.rsplit("```", 1)[0].strip()
-    if not text:
-        return None
-    return schema.model_validate_json(text)
+    return _parse_json_reply(response, schema)
 
 
 def _invoke_text_once(llm: BaseChatModel, prompt: str) -> str:
@@ -705,7 +808,8 @@ def safe_invoke_with_structured_output(
     schema_name = getattr(schema, "__name__", str(schema))
     structured_kwargs = _structured_output_kwargs(llm)
     guided_json = _is_hosted_chat_nvidia(llm)
-    if structured_kwargs.get("method") == "json_mode":
+    method = structured_kwargs.get("method")
+    if method in ("json_mode", "prompt_json"):
         # json_mode only enables response_format=json_object; it does not tell
         # the model what shape to emit. Put the schema in a system message so
         # the model has the field names and types.
@@ -726,6 +830,9 @@ def safe_invoke_with_structured_output(
             if guided_json:
                 with _inflight_guard():
                     result = _invoke_guided_json(llm, ordered, schema)
+            elif method == "prompt_json":
+                with _inflight_guard():
+                    result = _invoke_prompt_json(llm, ordered, schema)
             else:
                 model_llm = llm.with_structured_output(schema, **structured_kwargs)
                 with _inflight_guard():
